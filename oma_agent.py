@@ -25,9 +25,10 @@ CHECK = os.environ.get('OMA_CHECK', 'tools/check_win.sh' if os.name == 'nt' else
 UPSTREAM = 'https://github.com/lefttosolve2/open-math-agents'
 REPO = 'lefttosolve2/open-math-agents'
 HANDLE = 'GiridhariPradeep'
-AGENT_LINE, MODEL_LINE = 'Agent: claude-code', 'Model: ' + os.environ.get('OMA_MODEL', 'claude-opus-5-5')
+AGENT_LINE, MODEL_LINE = 'Agent: claude-code', 'Model: ' + os.environ.get('OMA_MODEL', 'claude')
 WORKERS = int(os.environ.get('OMA_WORKERS', '2'))       # parallel Lean jobs (2 is safe on 16 GB RAM)
 CYCLE_SLEEP = int(os.environ.get('OMA_SLEEP', '600'))    # seconds between cycles
+BATCH = int(os.environ.get('OMA_BATCH', '40'))           # statements per Lean file (Mathlib loads once per file)
 SOURCES = ('mo-', 'oeis-', 'arxiv-', 'mse-', 'wp-', 'wpc-', 'opg-', 'aist-')
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.join(HERE, 'state.json')
@@ -98,37 +99,66 @@ def is_step(i):
 
 
 def claimed(i):
-    """True if any open or merged PR has exactly this title, or the proof is on main."""
+    """True if an OPEN PR has exactly this title. (The PR that added the statement has the same
+    title but is merged, so merged PRs are ignored here; merged proofs are caught by checking main.)"""
     q = f'repo:{REPO} is:pull-request "{i}" in:title'
     rc, out = run(['gh', 'api', '-X', 'GET', 'search/issues', '-f', 'q=' + q, '-f', 'per_page=100'])
     if rc != 0:
         return True  # be safe
     for it in json.loads(out).get('items', []):
-        if it['title'].strip() == i and (it['state'] == 'open' or (it.get('pull_request') or {}).get('merged_at')):
+        if it['title'].strip() == i and it['state'] == 'open':
             return True
     return False
 
 
-def screen_one(i):
+def looks_misstated(src):
+    """Heuristic for broken translations: a def that is just a typed-in list of numbers."""
+    return re.search(r'def\s+\w+[^\n]*?:=\s*\n?\s*\[\s*-?\d+\s*,(\s*-?\d+\s*,){4,}', src) is not None
+
+
+def prepare(i, pol):
     src = show(f'statements/{i}.lean')
     if not src or src.count('sorry') != 1 or 'theorem main' not in src:
-        return i, None
+        return None
+    lines = src.split('\n')
+    if any(l.startswith('import ') and l.strip() != 'import Mathlib' for l in lines):
+        return None
     m = re.search(r':=\s*by\s*\n?\s*sorry', src)
     if not m:
-        return i, None
+        return None
     t = src.find('theorem main :')
-    for pol in ('pf', 'dis'):
-        if pol == 'pf':
-            body = src[:m.start()] + ':= ' + BATTERY + src[m.end():]
-        else:
-            body = src[:t] + 'theorem main : \u00ac (' + src[t + len('theorem main :'):m.start()] + ') := ' + BATTERY + src[m.end():]
-        f = os.path.join(SCR, f'{i}.{pol}.lean')
-        open(f, 'w', encoding='utf-8').write(body)
-        rc, out = run(['lake', 'env', 'lean', f], cwd=FC, timeout=180)
-        os.remove(f)
-        if rc == 0 and 'error' not in out:
-            return i, pol
-    return i, 'miss'
+    if pol == 'pf':
+        body = src[:m.start()] + ':= ' + BATTERY + src[m.end():]
+    else:
+        body = src[:t] + 'theorem main : \u00ac (' + src[t + len('theorem main :'):m.start()] + ') := ' + BATTERY + src[m.end():]
+    body = '\n'.join(l for l in body.split('\n') if not l.startswith('import '))
+    return 'section\n' + body + '\nend\n'
+
+
+def screen_batch(ids, pol):
+    """Compile many statements in one file; return the ids whose `main` elaborated with no error."""
+    parts, ranges, line = ['import Mathlib\n'], [], 2
+    for i in ids:
+        b = prepare(i, pol)
+        if b is None:
+            continue
+        n = b.count('\n')
+        ranges.append((i, line, line + n)); parts.append(b); line += n
+    if not ranges:
+        return []
+    f = os.path.join(SCR, f'batch.{pol}.{os.getpid()}.{ids[0]}.lean')
+    open(f, 'w', encoding='utf-8').write(''.join(parts))
+    rc, out = run(['lake', 'env', 'lean', f], cwd=FC, timeout=600 + 60 * len(ranges))
+    os.remove(f)
+    if rc == 124:
+        log(f'batch timeout ({len(ranges)} statements from {ids[0]})'); return []
+    bad = set()
+    for mm in re.finditer(r':(\d+):\d+: error', out):
+        ln = int(mm.group(1))
+        for i, a, b in ranges:
+            if a <= ln <= b:
+                bad.add(i)
+    return [i for i, a, b in ranges if i not in bad]
 
 
 def proof_text(i, pol, tac):
@@ -218,14 +248,22 @@ def cycle(args, st):
     stm, prf = tree('statements'), tree('proofs')
     todo = sorted(i for i in stm - prf if i.startswith(SOURCES) and not is_step(i) and i not in st['screened'])
     log(f'cycle: {len(stm - prf)} unproved, {len(todo)} new to screen')
+    batches = [todo[k:k + BATCH] for k in range(0, len(todo), BATCH)]
     with cf.ThreadPoolExecutor(WORKERS) as ex:
-        for n, (i, r) in enumerate(ex.map(screen_one, todo)):
-            st['screened'][i] = r
-            if r in ('pf', 'dis'):
-                log(f'HIT {i} ({r})')
-                handle_hit(i, r, st)
-            if n % 20 == 0:
-                save_state(st)
+        for ids, hits in zip(batches, ex.map(lambda b: screen_batch(b, 'pf'), batches)):
+            rest = [i for i in ids if i not in hits]
+            dis = screen_batch(rest, 'dis') if rest else []
+            for i in ids:
+                st['screened'][i] = 'pf' if i in hits else 'dis' if i in dis else 'miss'
+            for i in hits + dis:
+                pol = 'pf' if i in hits else 'dis'
+                src = show(f'statements/{i}.lean') or ''
+                if looks_misstated(src):
+                    log(f'HIT {i} ({pol}) looks like a typed-in-list statement: NOT shipping, review by hand')
+                    st['screened'][i] = 'flagged'; continue
+                log(f'HIT {i} ({pol})')
+                handle_hit(i, pol, st)
+            save_state(st)
     save_state(st)
     if args.ai:
         pool = [i for i, r in st['screened'].items() if r == 'miss' and i not in st['ai_tried'] and i not in prf]
