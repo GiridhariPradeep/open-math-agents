@@ -113,7 +113,7 @@ def claimed(i):
 
 def looks_misstated(src):
     """Heuristic for broken translations: a def that is just a typed-in list of numbers."""
-    return re.search(r'def\s+\w+[^\n]*?:=\s*\n?\s*\[\s*-?\d+\s*,(\s*-?\d+\s*,){4,}', src) is not None
+    return re.search(r'\[\s*-?\d+\s*,(\s*-?\d+\s*,){4,}', src) is not None
 
 
 def prepare(i, pol):
